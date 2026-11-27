@@ -1,8 +1,8 @@
 {
   "name": "aibank-server",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "private": true,
-  "description": "AIBANK API Server — Express + JWT + NECTAco/Azify + GTK Integration",
+  "description": "AIBANK API Server — Express + JWT + DEMO_MODE (sem Necta/Azify) + GTK",
   "main": "serve.js",
   "scripts": {
     "start": "node serve.js",
