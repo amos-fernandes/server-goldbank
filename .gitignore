@@ -1,6 +1,5 @@
 node_modules/
-.env.private
+server.log
+npm-debug.log*
 .env
 .env.*
-!.env.private.example
-db.json
