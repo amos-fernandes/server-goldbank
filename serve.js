@@ -828,6 +828,74 @@ app.post('/api/crypto/buy', authenticateToken, requireFingerprint, (req, res) =>
   res.json({ success: true, estimatedCoinAmount: amountBRL / 1000, coin, amountBRL, message: `Compra de ${coin} realizada.` });
 });
 
+// ─── FUND (Exodus) — fonte da verdade: painel Moisés/VPS ─────────────────────
+const FUND_NAV_URL = process.env.FUND_NAV_URL || 'https://moises.verticalagent.com.br/api/fund';
+// Painel atrás de basic auth do nginx: 'usuario:senha' via env (nunca hardcode)
+const FUND_NAV_BASIC_AUTH = process.env.FUND_NAV_BASIC_AUTH || '';
+const FUND_CACHE_TTL_MS = 5 * 60 * 1000;
+let _fundCache = { data: null, fetchedAt: 0 };
+
+const DEMO_FUND_NAV = {
+  demo: true,
+  conta: 'DUP640472 (IBKR Paper) — DEMO',
+  nav_usd: 966409.28,
+  fifo_mensal: { '2026-07': 13559.51, '2026-08': 31389.89, '2026-09': 4845.93, '2026-10': 8983.06 },
+  fifo_acumulado_usd: 58778.4,
+  exposure: { tier: 1, tier_name: 'pilot', cap_pct_nlv: 0.05 },
+  disclaimer: 'Conta paper. Dados para fins educacionais — não é oferta de valores mobiliários.',
+};
+
+async function getFundData() {
+  const now = Date.now();
+  if (_fundCache.data && now - _fundCache.fetchedAt < FUND_CACHE_TTL_MS) {
+    return { payload: _fundCache.data, cached: true };
+  }
+  const { data } = await axios.get(FUND_NAV_URL, {
+    timeout: 8000,
+    headers: FUND_NAV_BASIC_AUTH
+      ? { Authorization: `Basic ${Buffer.from(FUND_NAV_BASIC_AUTH).toString('base64')}` }
+      : {},
+  });
+  const scorecard = data.exodus_scorecard || {};
+  const ladder = data.exposure_ladder ? data.exposure_ladder.ladder || {} : {};
+  const payload = {
+    demo: false,
+    conta: scorecard.conta,
+    nav_usd: data.exposure_ladder ? data.exposure_ladder.evidence.nlv_usd : null,
+    fifo_mensal: scorecard.ibkr_fifo_oficial_mensal,
+    fifo_acumulado_usd: scorecard.jul_out_acumulado_usd,
+    reconciliacao: scorecard.reconciliacao_flex || null,
+    exposure: {
+      tier: ladder.tier,
+      tier_name: ladder.tier_name,
+      cap_pct_nlv: ladder.cap_pct_nlv,
+      blocking: ladder.blocking || [],
+    },
+    generated_at: scorecard.generated_at,
+    served_at: data.served_at,
+    disclaimer: 'Conta paper. Dados para fins educacionais — não é oferta de valores mobiliários.',
+  };
+  _fundCache = { data: payload, fetchedAt: now };
+  return { payload, cached: false };
+}
+
+app.get('/api/fund/nav', authenticateToken, async (req, res) => {
+  if (req.query.demo === 'true' || req.headers['x-demo-mode'] === 'true') {
+    return res.json(DEMO_FUND_NAV);
+  }
+  try {
+    const { payload, cached } = await getFundData();
+    res.json({ ...payload, cached });
+  } catch (err) {
+    console.error('[FUND NAV ERROR]', err.message);
+    // serve último dado válido dentro de 24h; senão erro
+    if (_fundCache.data && Date.now() - _fundCache.fetchedAt < 24 * 60 * 60 * 1000) {
+      return res.json({ ..._fundCache.data, cached: true, stale: true });
+    }
+    res.status(502).json({ error: 'Fonte do fundo indisponível no momento.' });
+  }
+});
+
 // ─── USER ────────────────────────────────────────────────────────────────────
 app.post('/api/user/mb-credentials', authenticateToken, async (req, res) => {
   const enc = encryptValue(JSON.stringify(req.body));
