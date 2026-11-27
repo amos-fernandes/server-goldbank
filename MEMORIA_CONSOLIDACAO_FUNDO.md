@@ -104,3 +104,26 @@
      PixProvider → quebraria o padrão "cota identified" — NÃO usar no fundo
 - Ação: teste de round-trip pequeno ANTES da integração; mantido 1º Link
   (entrada) / 2º DePix (saída)
+
+## ✅ Fase (c) implementada (30/11)
+
+**server-goldbank** (branch fix/demo-offline-local, até `bf14cf1`):
+- POST /api/fund/subscribe (auth+fingerprint) → PixProvider charge com
+  externalReference 'fund:sub:…' + chargeId na resposta (auditoria no app)
+- webhook: fund: PAID → crédito identified (match por charge_id; charge
+  sem subscription pendente = ignorado, anti-fantasma)
+- crédito: allocated_usd = BRL / usdToBrl (GTK info, fallback USDBRL_FALLBACK);
+  cotas = allocated / preço; preço = NAV / cotas outstanding (abertura US$100)
+- GET /api/fund/positions · POST /api/fund/redeem (D+1, depix|pix)
+- fundUpsertNav → fund_nav_snapshots + fund_quota_prices (Postgres)
+- **FIX DE PRODUÇÃO (achado pelo teste novo):** _try do PixProvider
+  retornava o response axios inteiro → callers liam data.url = undefined →
+  TODO Pix deposit/transfer/statement do server voltava vazio. Unwrap no
+  _try corrige 10 call sites. Mesmo fix aplicado no aibank-mobile
+- fund.test.js: 7/7 (subscribe → webhook → crédito 1:1 → anti-fantasma →
+  redeem); aibank-mobile: 43 testes, 39 passando (era 35) — restam 4 por
+  drift de mock/endpoints removidos (GTK deposit valid., pix-keys
+  (endpoint não existe mais), circuit breaker)
+- BUG do app corrigido: depix.tsx:65 depixAddress → depixAddress: depositAddress
+- Pendente: aplicar migração 005 no Postgres do Render; card no app;
+  promoção do server completo ao Render; PRs para main
