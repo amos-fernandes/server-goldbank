@@ -1,5 +1,6 @@
 node_modules/
 server.log
+db.json
 npm-debug.log*
 .env
 .env.*
