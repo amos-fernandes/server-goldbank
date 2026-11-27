@@ -280,7 +280,8 @@ class PixProvider {
     try {
       const result = await fn();
       if (provider === this.fallback) this._recordSuccess();
-      return { success: true, data: result, provider };
+      // unwrap do response axios: callers leem data.url etc. direto do payload
+      return { success: true, data: result?.data ?? result, provider };
     } catch (err) {
       if (provider === this.primary) this._recordFailure();
       throw err;
@@ -885,7 +886,10 @@ app.get('/api/fund/nav', authenticateToken, async (req, res) => {
   }
   try {
     const { payload, cached } = await getFundData();
-    res.json({ ...payload, cached });
+    // NAV alimenta o store do fundo (baseline de cotas + preço da cota)
+    await fundUpsertNav(payload);
+    const price = fundQuotaPrice();
+    res.json({ ...payload, quota_value_usd: price ? parseFloat(price.toFixed(4)) : null, cached });
   } catch (err) {
     console.error('[FUND NAV ERROR]', err.message);
     // serve último dado válido dentro de 24h; senão erro
@@ -894,6 +898,265 @@ app.get('/api/fund/nav', authenticateToken, async (req, res) => {
     }
     res.status(502).json({ error: 'Fonte do fundo indisponível no momento.' });
   }
+});
+
+// ─── FUND STORE (Exodus) — cotas auditáveis, padrão FASE 0 ───────────────────
+// Regra de honra: toda cota nasce "identified" — subscription ↔ charge_id do
+// PixProvider ↔ webhook PAID ↔ crédito. Entrada SEM charge (deposito direto na
+// carteira) é proibida no fundo: quebra o ledger.
+const FUND_INITIAL_QUOTA_USD = 100.0;  // cota de abertura (NAV_inicial/cotas)
+const FUND_MIN_SUB_BRL = 100.0;
+const fundMemory = {
+  subs: [],                          // {id,user_id,amount_brl,status,charge_id,paid_at,allocated_usd,quotas,quota_price}
+  redemptions: [],                   // {id,user_id,quotas,status,est_value_usd,quota_price}
+  positions: new Map(),              // user_id → {quotas, cost_brl}
+  quotasOutstanding: null,
+  lastNav: null,                     // {nav_usd, generated_at}
+};
+
+function fundEnsureBaseline() {
+  if (fundMemory.quotasOutstanding == null && fundMemory.lastNav) {
+    fundMemory.quotasOutstanding = fundMemory.lastNav.nav_usd / FUND_INITIAL_QUOTA_USD;
+  }
+}
+
+function fundQuotaPrice() {
+  fundEnsureBaseline();
+  if (!fundMemory.lastNav || !fundMemory.quotasOutstanding) return null;
+  return fundMemory.lastNav.nav_usd / fundMemory.quotasOutstanding;
+}
+
+async function fundUpsertNav(payload) {
+  if (!payload || !payload.nav_usd) return;
+  fundMemory.lastNav = { nav_usd: payload.nav_usd, generated_at: payload.generated_at };
+  if (!USE_DB) return;
+  try {
+    await pool.query(
+      `INSERT INTO fund_nav_snapshots (snapshot_date, nav_usd, exposure_tier, cap_pct_nlv, generated_at)
+       VALUES (CURRENT_DATE, $1, $2, $3, $4)
+       ON CONFLICT (snapshot_date) DO UPDATE SET nav_usd = EXCLUDED.nav_usd, generated_at = EXCLUDED.generated_at`,
+      [payload.nav_usd, payload.exposure?.tier ?? null, payload.exposure?.cap_pct_nlv ?? null, payload.generated_at || null],
+    );
+    const price = fundQuotaPrice();
+    if (price) {
+      await pool.query(
+        `INSERT INTO fund_quota_prices (snapshot_date, quota_value_usd, quotas_outstanding)
+         VALUES (CURRENT_DATE, $1, $2)
+         ON CONFLICT (snapshot_date) DO UPDATE SET quota_value_usd = EXCLUDED.quota_value_usd, quotas_outstanding = EXCLUDED.quotas_outstanding`,
+        [price, fundMemory.quotasOutstanding],
+      );
+    }
+  } catch (err) {
+    console.error('[FUND NAV DB ERROR]', err.message);
+  }
+}
+
+async function getUsdBrl() {
+  try {
+    const { data: info } = await gtkApi.get('/api/v1/system/info');
+    const fx = parseFloat(info.usdToBrl ?? 0);
+    if (fx > 0) return fx;
+  } catch { /* fallback abaixo */ }
+  return parseFloat(process.env.USDBRL_FALLBACK || '5.5');
+}
+
+async function fundCreditSubscription(sub) {
+  // Crédito em cotas: allocated_usd = BRL / FX; cotas = usd / preço da cota
+  const fx = await getUsdBrl();
+  const usd = sub.amount_brl / fx;
+  const price = fundQuotaPrice();
+  if (!price) throw new Error('NAV indisponível — cota não creditada (sub permanece paid, sem allocated)');
+  const quotas = usd / price;
+  sub.allocated_usd = usd;
+  sub.quotas = quotas;
+  sub.quota_price = price;
+  sub.status = 'allocated';
+  fundMemory.quotasOutstanding = (fundMemory.quotasOutstanding || 0) + quotas;
+  const pos = fundMemory.positions.get(sub.user_id) || { quotas: 0, cost_brl: 0 };
+  pos.quotas += quotas;
+  pos.cost_brl += sub.amount_brl;
+  fundMemory.positions.set(sub.user_id, pos);
+  if (USE_DB) {
+    try {
+      await pool.query(
+        `UPDATE fund_subscriptions SET status='allocated', allocated_usd=$2, quotas=$3, quota_price=$4, updated_at=now() WHERE id=$1`,
+        [sub.id, usd, quotas, price],
+      );
+      await pool.query(
+        `INSERT INTO fund_positions (user_id, quotas, cost_brl) VALUES ($1,$2,$3)
+         ON CONFLICT (user_id) DO UPDATE SET quotas = fund_positions.quotas + EXCLUDED.quotas,
+           cost_brl = fund_positions.cost_brl + EXCLUDED.cost_brl, updated_at = now()`,
+        [sub.user_id, quotas, sub.amount_brl],
+      );
+    } catch (err) {
+      console.error('[FUND CREDIT DB ERROR]', err.message);
+    }
+  }
+  console.log(`[FUND] ✅ cota creditada: ${quotas.toFixed(6)} cotas @ US$${price.toFixed(4)} → sub ${sub.charge_id} (${sub.user_id})`);
+  return sub;
+}
+
+async function fundHandlePaidCharge(charge, providerName) {
+  // externalReference = 'fund:sub:<chargeId>' — só credita o que nasceu identified
+  const chargeId = charge.id;
+  const sub = fundMemory.subs.find(s => s.charge_id === chargeId && s.status === 'pending');
+  if (!sub) {
+    console.warn(`[FUND WEBHOOK] charge ${chargeId} sem subscription pendente — ignorado (anti-fantasma)`);
+    return;
+  }
+  sub.paid_at = new Date().toISOString();
+  sub.status = 'paid';
+  if (USE_DB) {
+    try {
+      await pool.query(`UPDATE fund_subscriptions SET status='paid', paid_at=now(), updated_at=now() WHERE id=$1`, [sub.id]);
+    } catch (err) {
+      console.error('[FUND WEBHOOK DB ERROR]', err.message);
+    }
+  }
+  await fundCreditSubscription(sub);
+}
+
+app.post('/api/fund/subscribe', authenticateToken, requireFingerprint, async (req, res) => {
+  const amountBRL = parseFloat(req.body.amountBRL);
+  if (!amountBRL || amountBRL < FUND_MIN_SUB_BRL) {
+    return res.status(400).json({ error: `Valor mínimo de subscrição: R$ ${FUND_MIN_SUB_BRL.toFixed(2)}.` });
+  }
+  if (isDemoUser(req.user)) {
+    return res.json({
+      demo: true,
+      subscriptionId: 'sub_demo_001',
+      amountBRL,
+      paymentLink: 'https://pay.nectaco.com.br/demo-fund',
+      qrCodePayload: demoQrPayload(amountBRL),
+      quotaValueEstimateUsd: 100.0,
+      disclaimer: DEMO_FUND_NAV.disclaimer,
+      message: 'DEMO: nenhuma cobrança real foi criada.',
+    });
+  }
+  const externalReference = `fund:sub:${Date.now()}-${req.user.id}`;
+  try {
+    const result = await pixProvider.createPixDeposit({
+      amount: Math.round(amountBRL * 100),
+      description: 'Subscrição de cotas — Fundo Exodus (educacional)',
+      customerId: req.user.nectaAccountId || req.user.id,
+      externalReference,
+      expiresIn: 86400,
+    });
+    if (!result.success) throw new Error(result.error || 'charge falhou');
+    const sub = {
+      id: fundMemory.subs.length + 1,
+      user_id: req.user.id,
+      amount_brl: amountBRL,
+      status: 'pending',
+      charge_id: String(result.chargeId),
+      charge_payload: { provider: result.provider, externalReference },
+      created_at: new Date().toISOString(),
+    };
+    fundMemory.subs.push(sub);
+    if (USE_DB) {
+      try {
+        const { rows } = await pool.query(
+          `INSERT INTO fund_subscriptions (user_id, amount_brl, status, payment_method, charge_id, charge_payload)
+           VALUES ($1,$2,'pending','payment_link',$3,$4) RETURNING id`,
+          [sub.user_id, sub.amount_brl, sub.charge_id, sub.charge_payload],
+        );
+        sub.id = rows[0]?.id ?? sub.id;
+      } catch (err) {
+        console.error('[FUND SUB DB ERROR]', err.message);
+      }
+    }
+    const price = fundQuotaPrice();
+    res.json({
+      subscriptionId: sub.id,
+      chargeId: sub.charge_id,
+      amountBRL,
+      paymentLink: result.paymentLink,
+      qrCodePayload: result.qrCodePayload,
+      expiresAt: result.expiresAt,
+      provider: result.provider,
+      quotaValueEstimateUsd: price ? parseFloat(price.toFixed(4)) : null,
+      disclaimer: DEMO_FUND_NAV.disclaimer,
+    });
+  } catch (err) {
+    console.error('[FUND SUBSCRIBE ERROR]', err.message);
+    res.status(502).json({ error: 'Falha ao criar cobrança de subscrição.' });
+  }
+});
+
+app.get('/api/fund/positions', authenticateToken, async (req, res) => {
+  if (isDemoUser(req.user)) {
+    return res.json({
+      demo: true,
+      quotas: 25.5,
+      cost_brl: 13500.0,
+      quota_value_usd: 100.0,
+      nav_usd: DEMO_FUND_NAV.nav_usd,
+      disclaimer: DEMO_FUND_NAV.disclaimer,
+    });
+  }
+  const pos = fundMemory.positions.get(req.user.id) || { quotas: 0, cost_brl: 0 };
+  const price = fundQuotaPrice();
+  res.json({
+    quotas: parseFloat(pos.quotas.toFixed(8)),
+    cost_brl: parseFloat(pos.cost_brl.toFixed(2)),
+    quota_value_usd: price ? parseFloat(price.toFixed(4)) : null,
+    value_usd: price ? parseFloat((pos.quotas * price).toFixed(2)) : null,
+    nav_usd: fundMemory.lastNav ? fundMemory.lastNav.nav_usd : null,
+    disclaimer: DEMO_FUND_NAV.disclaimer,
+  });
+});
+
+app.post('/api/fund/redeem', authenticateToken, requireFingerprint, async (req, res) => {
+  const quotas = parseFloat(req.body.quotas);
+  if (!quotas || quotas <= 0) return res.status(400).json({ error: 'Quantidade de cotas inválida.' });
+  const pos = isDemoUser(req.user)
+    ? { quotas: 25.5, cost_brl: 13500.0 }
+    : fundMemory.positions.get(req.user.id) || { quotas: 0, cost_brl: 0 };
+  if (quotas > pos.quotas) {
+    return res.status(400).json({ error: `Posição insuficiente: ${pos.quotas.toFixed(6)} cotas.` });
+  }
+  const price = fundQuotaPrice();
+  const estUsd = price ? quotas * price : null;
+  if (isDemoUser(req.user)) {
+    return res.json({
+      demo: true,
+      redemptionId: 'red_demo_001',
+      quotas, quota_price: price, est_value_usd: estUsd,
+      status: 'requested',
+      payout_method: 'depix',
+      settlement: 'D+1',
+      disclaimer: DEMO_FUND_NAV.disclaimer,
+      message: 'DEMO: resgate simulado.',
+    });
+  }
+  const redemption = {
+    id: fundMemory.redemptions.length + 1,
+    user_id: req.user.id,
+    quotas, est_value_usd: estUsd, quota_price: price,
+    status: 'requested',
+    payout_method: req.body.payoutMethod === 'pix' ? 'pix' : 'depix',
+    created_at: new Date().toISOString(),
+  };
+  fundMemory.redemptions.push(redemption);
+  if (USE_DB) {
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO fund_redemptions (user_id, quotas, est_value_usd, quota_price, status, payout_method)
+         VALUES ($1,$2,$3,$4,'requested',$5) RETURNING id`,
+        [redemption.user_id, quotas, estUsd, price, redemption.payout_method],
+      );
+      redemption.id = rows[0]?.id ?? redemption.id;
+    } catch (err) {
+      console.error('[FUND REDEEM DB ERROR]', err.message);
+    }
+  }
+  res.json({
+    redemptionId: redemption.id,
+    quotas, quota_price: price, est_value_usd: estUsd,
+    status: 'requested', payout_method: redemption.payout_method,
+    settlement: 'D+1',
+    disclaimer: DEMO_FUND_NAV.disclaimer,
+  });
 });
 
 // ─── USER ────────────────────────────────────────────────────────────────────
@@ -1210,7 +1473,17 @@ app.post('/api/pix/webhook', async (req, res) => {
     charge = event?.data?.charge || event?.charge;
     if (!charge || charge.status !== 'paid') return;
   }
-  if (!charge.externalReference?.startsWith('gtk:')) return;
+  if (!charge.externalReference?.startsWith('gtk:')) {
+    // Fundo Exodus: externalReference = 'fund:sub:...' → cota identified
+    if (charge.externalReference?.startsWith('fund:')) {
+      try {
+        await fundHandlePaidCharge(charge, isNecta ? 'necta' : 'azify');
+      } catch (err) {
+        console.error('[FUND WEBHOOK ERROR]', err.message);
+      }
+    }
+    return;
+  }
   const walletAddress = charge.externalReference.replace('gtk:', '');
   if (!/^0x[a-fA-F0-9]{40}$/.test(walletAddress)) return;
 
