@@ -79,3 +79,28 @@
 ## 🔐 Segurança (status)
 - Render env: garantir FUND_NAV_URL/FUND_NAV_BASIC_AUTH no dashboard (não em código)
 - Painel Moisés: manter basic auth; trocar senha na rotação
+
+## 📥 Referência analisada (30/11) — Reel @transformacaobtc sobre DePix/Liquid
+
+- Conteúdo (colado pelo Amos; Instagram bloqueia acesso automatizado):
+  DePix = real digital na rede Liquid (1:1 BRL), ponte via DeFlow (Pix→DePix),
+  carteira SideSwap sem cadastro, Confidential Transactions escondem
+  valores/moeda de quem olha de fora; troca DePix↔BTC/USDT na SideSwap;
+  entrada Pix sempre registrada (privacidade ≠ invisibilidade ≠ sonegação)
+- **Gate aplicado:** conteúdo educativo com pitch comercial (código referral,
+  app próprio) — claims técnicos do Liquid são reais (Confidential Transactions
+  existem), mas self-reported. Hipótese a validar, não evidência
+- **O que valida nosso design:** DePix como perna de SAÍDA (resgate) do fundo
+  sem expor chave Pix/IP — alinhado à decisão "Link p/ entrada, DePix p/ saída";
+  migração 005 já aceita payout_method='depix'
+- **Riscos a verificar ANTES de adotar (gate PhD, não hallucinar):**
+  1. Emissor do DePix e lastro/redenção 1:1 — quem custodia, auditoria? (verificar)
+  2. Não é DREX/BACEN — stablecoin privada; fluxo XP/compliance pode exigir
+     moeda regulada no resgate
+  3. Liquidez de saída: profundidade SideSwap para valores de fundo (teste de
+     round-trip R$ 100 ida-e-volta: taxa + slippage + tempo)
+  4. KYC na ponte: DeFlow registra entrada (o reel admite); neblina é só pós-ponte
+  5. Depósito direto de clientes na carteira (bônus do reel) = sem charge_id do
+     PixProvider → quebraria o padrão "cota identified" — NÃO usar no fundo
+- Ação: teste de round-trip pequeno ANTES da integração; mantido 1º Link
+  (entrada) / 2º DePix (saída)
