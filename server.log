@@ -1,0 +1,6 @@
+◇ injected env (9) from .env.private // tip: ⌘ enable debugging { debug: true }
+[DB] DATABASE_URL não configurado — usando memória (desenvolvimento/demo)
+
+💎 AIBANK API v3.0 [development] → porta 8082 💎
+
+[DEMO] Login demo ativado
