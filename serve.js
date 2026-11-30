@@ -1709,6 +1709,12 @@ app.get('/health', async (req, res) => {
   res.json({ status: 'ok', version: '3.0.0', env: NODE_ENV, db: dbOk ? 'ok' : 'memory', mode: USE_DB ? 'postgresql' : 'in-memory', demo: IS_DEMO_MODE, timestamp: new Date().toISOString() });
 });
 
+// ─── PRIVACY POLICY (pública — requisito Play Console) ──────────────────────
+app.get('/privacy-policy', (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.sendFile(path.join(__dirname, 'templates', 'privacy-policy.html'));
+});
+
 app.use((req, res) => res.status(404).json({ error: 'Not Found' }));
 
 // ─── START ───────────────────────────────────────────────────────────────────
