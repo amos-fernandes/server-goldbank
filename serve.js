@@ -9,6 +9,7 @@ const axios = require('axios');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const path = require('path');
+const fs = require('fs');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
@@ -33,7 +34,17 @@ const {
   NODE_ENV = 'development',
   ALLOWED_ORIGINS = 'http://localhost:8081,exp://localhost:8081,http://localhost:19006,http://localhost:3000',
   DATABASE_URL,
+  DEMO_MODE,
 } = process.env;
+
+// ─── DEMO_MODE — mock total de PIX/banking (sem Necta/Azify) ──────────────────
+// Ativa com DEMO_MODE=true|1 ou automaticamente quando não há credenciais.
+// Azify foi descontinuado como fallback; Necta só volta com credenciais reais.
+const IS_DEMO_MODE = ['true', '1'].includes(String(DEMO_MODE || '').toLowerCase())
+  || (!NECTA_API_KEY && !AZIFY_API_KEY);
+if (IS_DEMO_MODE) {
+  console.log('[MODE] DEMO_MODE ativo — Necta/Azify desligados; PIX/banking mock para todos os usuários');
+}
 
 // ─── PostgreSQL (in-memory fallback when DATABASE_URL is not set) ─────────────
 const USE_DB = !!DATABASE_URL;
@@ -76,6 +87,14 @@ async function initDb() {
       )
     `);
     console.log('[DB] PostgreSQL conectado ✅ schema OK');
+    // Migrações idempotentes (migrations/*.sql em ordem) — aplicadas no boot
+    const mdir = path.join(__dirname, 'migrations');
+    if (fs.existsSync(mdir)) {
+      for (const f of fs.readdirSync(mdir).filter(f => f.endsWith('.sql')).sort()) {
+        await client.query(fs.readFileSync(path.join(mdir, f), 'utf8'));
+        console.log(`[DB] migração aplicada: ${f}`);
+      }
+    }
   } finally {
     client.release();
   }
@@ -289,6 +308,17 @@ class PixProvider {
   }
 
   async createPixDeposit({ amount, description, customerId, externalReference, expiresIn }) {
+    if (IS_DEMO_MODE) {
+      const chargeId = `demo_${Date.now()}`;
+      console.log(`[PIX DEMO] charge mock ${chargeId} (R$ ${(amount / 100).toFixed(2)} | extRef=${externalReference || '—'})`);
+      return {
+        success: true, provider: 'demo',
+        paymentLink: `https://pay.demo.brdcbank.app/charge/${chargeId}`,
+        qrCodeBase64: '', qrCodePayload: demoQrPayload(amount / 100),
+        value: amount / 100, chargeId,
+        expiresAt: new Date(Date.now() + (expiresIn || 86400) * 1000).toISOString(),
+      };
+    }
     const useFallback = this._shouldUseFallback();
     const first = useFallback ? this.fallback : this.primary;
     const second = useFallback ? this.primary : this.fallback;
@@ -332,6 +362,9 @@ class PixProvider {
   }
 
   async createPixTransfer({ amount, pixKey, pixKeyType, description, accountId }) {
+    if (IS_DEMO_MODE) {
+      return { success: true, id: 'demo_pix_send_' + Date.now(), status: 'COMPLETED', value: amount / 100, provider: 'demo' };
+    }
     const useFallback = this._shouldUseFallback();
     const first = useFallback ? this.fallback : this.primary;
     const second = useFallback ? this.primary : this.fallback;
@@ -360,6 +393,7 @@ class PixProvider {
   }
 
   async getAccountBalance(accountId) {
+    if (IS_DEMO_MODE) return { balance: 12500.50, availableBalance: 12500.50, provider: 'demo' };
     for (const provider of [this.primary, this.fallback]) {
       try {
         if (provider === 'necta') {
@@ -379,6 +413,7 @@ class PixProvider {
   }
 
   async getTransactions(accountId, params = {}) {
+    if (IS_DEMO_MODE) return { transactions: [], provider: 'demo' };
     for (const provider of [this.primary, this.fallback]) {
       try {
         if (provider === 'necta') {
@@ -396,6 +431,7 @@ class PixProvider {
   }
 
   async createCustomer(customerData) {
+    if (IS_DEMO_MODE) return { success: true, provider: 'demo', customerId: 'cus_demo_' + Date.now(), status: 'ACTIVE', accountId: 'acct_demo_' + Date.now() };
     for (const provider of [this.primary, this.fallback]) {
       try {
         if (provider === 'necta') {
@@ -413,6 +449,7 @@ class PixProvider {
   }
 
   async getKycStatus(customerId) {
+    if (IS_DEMO_MODE) return { success: true, provider: 'demo', status: 'APPROVED', documents: [] };
     for (const provider of [this.primary, this.fallback]) {
       try {
         if (provider === 'necta') {
@@ -615,12 +652,17 @@ app.post('/api/auth/register', async (req, res) => {
       return res.json(safeUser({ ...existing, token }));
     }
 
-    const { data: customer } = await necta.post('/v1/customers', {
-      name, email: normalizedEmail, cpfCnpj: cpfCnpj.replace(/\D/g, ''),
-      mobilePhone: phone.replace(/\D/g, ''), birthDate,
-      address, addressNumber, complement: req.body.complement,
-      neighborhood, postalCode: postalCode.replace(/\D/g, ''),
-    });
+    let customer;
+    if (IS_DEMO_MODE) {
+      customer = { id: 'cus_demo_' + Date.now(), status: 'ACTIVE', accountId: 'acct_demo_' + Date.now() };
+    } else {
+      ({ data: customer } = await necta.post('/v1/customers', {
+        name, email: normalizedEmail, cpfCnpj: cpfCnpj.replace(/\D/g, ''),
+        mobilePhone: phone.replace(/\D/g, ''), birthDate,
+        address, addressNumber, complement: req.body.complement,
+        neighborhood, postalCode: postalCode.replace(/\D/g, ''),
+      }));
+    }
 
     const passwordHash = await bcrypt.hash(password, 12);
     const token = issueToken(customer.id, normalizedEmail);
@@ -1083,6 +1125,30 @@ app.post('/api/fund/subscribe', authenticateToken, requireFingerprint, async (re
   }
 });
 
+// DEMO_MODE: simula o webhook PAID — prova o crédito identified no palco
+// (charge_id → webhook → crédito 1:1; mesmo caminho do webhook real)
+app.post('/api/fund/subscriptions/:id/simulate-payment', authenticateToken, async (req, res) => {
+  if (!IS_DEMO_MODE) return res.sendStatus(404);
+  const sub = fundMemory.subs.find(
+    s => String(s.id) === String(req.params.id) && s.user_id === req.user.id && s.status === 'pending',
+  );
+  if (!sub) return res.status(404).json({ error: 'Subscrição pendente não encontrada para este usuário.' });
+  try {
+    await fundHandlePaidCharge(
+      { id: sub.charge_id, status: 'PAID', externalReference: sub.charge_payload?.externalReference || `fund:sub:${sub.id}` },
+      'demo',
+    );
+    res.json({
+      success: true, subscriptionId: sub.id, status: sub.status,
+      allocated_usd: sub.allocated_usd, quotas: sub.quotas, quota_price: sub.quota_price,
+      message: 'DEMO: webhook PAID simulado — cota creditada (padrão identified).',
+    });
+  } catch (err) {
+    console.error('[FUND SIMULATE ERROR]', err.message);
+    res.status(502).json({ error: err.message });
+  }
+});
+
 app.get('/api/fund/positions', authenticateToken, async (req, res) => {
   if (isDemoUser(req.user)) {
     return res.json({
@@ -1176,6 +1242,10 @@ app.post('/api/user/kyc', authenticateToken, async (req, res) => {
   if (isDemoUser(customerId)) {
     return res.json({ success: true, kycStatus: 'APPROVED', documentId: 'doc_demo_kyc', message: 'KYC aprovado automaticamente (modo demo).' });
   }
+  if (IS_DEMO_MODE) {
+    await updateUser(req.user.id, { kycStatus: 'APPROVED' });
+    return res.json({ success: true, kycStatus: 'APPROVED', documentId: 'doc_demo_' + Date.now(), message: 'DEMO_MODE: KYC aprovado automaticamente.' });
+  }
   if (req.user.kycStatus === 'APPROVED') {
     return res.status(400).json({ error: 'Identidade já verificada e aprovada.' });
   }
@@ -1206,6 +1276,10 @@ app.get('/api/user/kyc-status', authenticateToken, async (req, res) => {
   if (!customerId) return res.json({ kycStatus: req.user.kycStatus || 'NOT_STARTED' });
   if (isDemoUser(customerId)) {
     return res.json({ kycStatus: 'APPROVED', documents: [{ id: 'doc_demo_001', type: 'IDENTIFICATION', status: 'APPROVED' }] });
+  }
+  if (IS_DEMO_MODE) {
+    if (req.user.kycStatus !== 'APPROVED') await updateUser(req.user.id, { kycStatus: 'APPROVED' });
+    return res.json({ kycStatus: 'APPROVED', documents: [] });
   }
   try {
     const { data } = await necta.get(`/v1/customers/${customerId}/kyc`);
@@ -1329,7 +1403,7 @@ app.post('/api/gtk/deposit/pix/create', authenticateToken, requireFingerprint, a
   if (!userAddress) return res.status(400).json({ error: 'Wallet ETH não encontrada. Registre novamente.' });
   if (!amount || amount < 1) return res.status(400).json({ error: 'Valor mínimo de R$ 1,00.' });
 
-  if (isDemoUser(req.user.id)) {
+  if (isDemoUser(req.user.id) || IS_DEMO_MODE) {
     const goldPriceBRL = 550.00;
     const goldGrams = amount / goldPriceBRL;
     return res.json({
@@ -1627,7 +1701,7 @@ app.get('/health', async (req, res) => {
   } else {
     dbOk = true;
   }
-  res.json({ status: 'ok', version: '3.0.0', env: NODE_ENV, db: dbOk ? 'ok' : 'memory', mode: USE_DB ? 'postgresql' : 'in-memory', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', version: '3.0.0', env: NODE_ENV, db: dbOk ? 'ok' : 'memory', mode: USE_DB ? 'postgresql' : 'in-memory', demo: IS_DEMO_MODE, timestamp: new Date().toISOString() });
 });
 
 app.use((req, res) => res.status(404).json({ error: 'Not Found' }));
