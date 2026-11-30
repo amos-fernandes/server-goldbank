@@ -47,7 +47,7 @@ if (IS_DEMO_MODE) {
 }
 
 // ─── PostgreSQL (in-memory fallback when DATABASE_URL is not set) ─────────────
-const USE_DB = !!DATABASE_URL;
+let USE_DB = !!DATABASE_URL;
 const inMemoryUsers = new Map();
 
 let pool = null;
@@ -61,6 +61,11 @@ if (USE_DB) {
   });
 } else {
   console.log('[DB] DATABASE_URL não configurado — usando memória (desenvolvimento/demo)');
+}
+
+function disableDb() {
+  USE_DB = false;
+  pool = null;
 }
 
 async function initDb() {
@@ -1715,8 +1720,13 @@ if (NODE_ENV !== 'test') {
       });
     })
     .catch(err => {
-      console.error('[DB FATAL]', err.message);
-      process.exit(1);
+      // Resiliência: DB indisponível no boot não derruba o server — cai para
+      // memória (fundMemory/users em memória). Perde persistência, não o serviço.
+      console.error('[DB WARNING] Postgres inacessível no boot — seguindo em memória:', err.message);
+      disableDb();
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`\n💎 AIBANK API v3.0 [${NODE_ENV}] → porta ${PORT} (memória) 💎\n`);
+      });
     });
 }
 
